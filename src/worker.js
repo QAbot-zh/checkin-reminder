@@ -481,6 +481,22 @@ const INDEX_HTML = `<!doctype html>
       }
     };
 
+    function loadSavedFilters() {
+      try {
+        const saved = JSON.parse(localStorage.getItem('filters'));
+        if (!saved || typeof saved.selectedGroup !== 'string' ||
+            !Array.isArray(saved.selectedTags) || !saved.selectedTags.every(t => typeof t === 'string') ||
+            !Array.isArray(saved.excludedTags) || !saved.excludedTags.every(t => typeof t === 'string')) return null;
+        const selectedTags = [...new Set(saved.selectedTags)];
+        return {
+          selectedGroup: saved.selectedGroup,
+          selectedTags,
+          excludedTags: [...new Set(saved.excludedTags)].filter(t => !selectedTags.includes(t))
+        };
+      } catch { return null; }
+    }
+
+    const savedFilters = loadSavedFilters();
     const state = {
       adminToken: localStorage.getItem('adminToken') || '',
       adminOK: false,
@@ -492,9 +508,9 @@ const INDEX_HTML = `<!doctype html>
       groups: [],
       allTags: [],
       checkinTypes: [],
-      selectedGroup: '',
-      selectedTags: ['有效'],
-      excludedTags: [],
+      selectedGroup: savedFilters?.selectedGroup || '',
+      selectedTags: savedFilters?.selectedTags || ['有效'],
+      excludedTags: savedFilters?.excludedTags || [],
       selectedCheckinType: '',
       lastAutoCheckinId: null,
       addTags: [],
@@ -504,6 +520,16 @@ const INDEX_HTML = `<!doctype html>
       collapseFilters: JSON.parse(localStorage.getItem('collapseFilters') || 'true'),
       modalOpen: false,
     };
+
+    function saveFilters() {
+      try {
+        localStorage.setItem('filters', JSON.stringify({
+          selectedGroup: state.selectedGroup,
+          selectedTags: state.selectedTags,
+          excludedTags: state.excludedTags
+        }));
+      } catch {}
+    }
 
     
     function setModalOpen(isOpen) {
@@ -746,6 +772,7 @@ const INDEX_HTML = `<!doctype html>
       $('#clearFilters').onclick = async () => {
         state.selectedGroup = ''; state.selectedTags = []; state.excludedTags = []; state.selectedCheckinType = '';
         $('#groupSelect').value = '';
+        saveFilters();
         await loadEntries(); renderFilters(); render();
       };
 
@@ -860,6 +887,17 @@ const INDEX_HTML = `<!doctype html>
       state.groups = data.groups || [];
       state.allTags = data.tags || [];
       state.checkinTypes = data.checkinTypes || [];
+      if (Array.isArray(data.groups) && Array.isArray(data.tags)) {
+        const selectedTags = state.selectedTags.filter(t => state.allTags.includes(t));
+        const excludedTags = state.excludedTags.filter(t => state.allTags.includes(t));
+        const selectedGroupExists = !state.selectedGroup || state.selectedGroup === '__unchecked__' || state.groups.includes(state.selectedGroup);
+        if (!selectedGroupExists || selectedTags.length !== state.selectedTags.length || excludedTags.length !== state.excludedTags.length) {
+          if (!selectedGroupExists) state.selectedGroup = '';
+          state.selectedTags = selectedTags;
+          state.excludedTags = excludedTags;
+          saveFilters();
+        }
+      }
       filterEntries();
     }
 
@@ -904,11 +942,11 @@ const INDEX_HTML = `<!doctype html>
     }
 
     function renderFilters() {
-      const sel = $('#groupSelect'); const keep = sel.value;
+      const sel = $('#groupSelect');
       sel.innerHTML = '<option value="">全部分组</option><option value="__unchecked__">仅未签到</option>' +
         state.groups.map(g => '<option value="'+escapeHtml(g)+'">'+escapeHtml(g)+'</option>').join('');
-      sel.value = state.selectedGroup || keep || '';
-      sel.onchange = async () => { state.selectedGroup = sel.value; await loadEntries(); render(); };
+      sel.value = state.selectedGroup;
+      sel.onchange = async () => { state.selectedGroup = sel.value; saveFilters(); await loadEntries(); render(); };
 
       const checkinTypeWrap = $('#checkinTypeChips'); checkinTypeWrap.innerHTML = '';
       const checkinTypeOption = document.createElement('button');
@@ -965,6 +1003,7 @@ const INDEX_HTML = `<!doctype html>
               if (excludeChip) excludeChip.classList.remove('exclude');
             }
           }
+          saveFilters();
           await loadEntries(); render();
         };
         wrap.appendChild(b);
@@ -989,6 +1028,7 @@ const INDEX_HTML = `<!doctype html>
               if (includeChip) includeChip.classList.remove('active');
             }
           }
+          saveFilters();
           await loadEntries(); render();
         };
         excludeWrap.appendChild(excludeB);
