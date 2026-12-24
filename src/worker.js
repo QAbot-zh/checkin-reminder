@@ -516,6 +516,7 @@ const INDEX_HTML = `<!doctype html>
       addTags: [],
       editTags: [],
       clicks: {},
+      pendingCheckins: new Set(),
       collapseHeader: JSON.parse(localStorage.getItem('collapseHeader') || 'false'),
       collapseFilters: JSON.parse(localStorage.getItem('collapseFilters') || 'true'),
       modalOpen: false,
@@ -1120,20 +1121,25 @@ const INDEX_HTML = `<!doctype html>
         }
         actionWrap.appendChild(badge);
 
+        const canRecord = !item.checked_today && item.can_checkin;
         const makeAnchorBtn = (label, href, kind, extraClass='btn-ghost') => {
           const a = document.createElement('a');
           a.href = href; a.target = '_blank'; a.rel = 'noopener';
           a.className = 'btn ' + extraClass;
           a.textContent = label;
-          a.addEventListener('click', () => markClicked(item.id, kind), { passive: true });
+          if (canRecord) {
+            a.addEventListener('click', () => markClicked(item, kind), { passive: true });
+          } else {
+            a.title = '仅打开网页，不记录签到';
+          }
           return a;
         };
 
         if (item.redeem_url) {
-          actionWrap.appendChild(makeAnchorBtn('领取 $', item.sign_url, 'sign', 'btn-dark'));
-          actionWrap.appendChild(makeAnchorBtn('前往兑换', item.redeem_url, 'redeem', 'btn-ghost'));
+          actionWrap.appendChild(makeAnchorBtn(canRecord ? '领取 $' : '打开领取页', item.sign_url, 'sign', 'btn-dark'));
+          actionWrap.appendChild(makeAnchorBtn(canRecord ? '前往兑换' : '打开兑换页', item.redeem_url, 'redeem', 'btn-ghost'));
         } else {
-          actionWrap.appendChild(makeAnchorBtn('签到', item.sign_url, 'sign', 'btn-dark'));
+          actionWrap.appendChild(makeAnchorBtn(canRecord ? '签到' : '打开网页', item.sign_url, 'sign', 'btn-dark'));
         }
 
         if (item.checked_today) {
@@ -1147,8 +1153,8 @@ const INDEX_HTML = `<!doctype html>
               if (state.lastAutoCheckinId === item.id) {
                 state.lastAutoCheckinId = null;
                 $('#undoBtn').classList.add('hidden');
-                clearClicks(item.id);
               }
+              clearClicks(item.id);
               await loadAllData(); render();
             } catch (e) { alert('撤销失败：' + e.message); }
           };
@@ -1477,6 +1483,7 @@ const INDEX_HTML = `<!doctype html>
 
 
     async function doCheckin(id) {
+      state.pendingCheckins.add(id);
       try {
         const res = await fetch('/api/checkin/' + id, {
           method: 'POST',
@@ -1484,27 +1491,27 @@ const INDEX_HTML = `<!doctype html>
           headers: { 'X-Admin-Token': state.adminToken }
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        state.lastAutoCheckinId = id;
-        $('#undoBtn').classList.remove('hidden');
+        clearClicks(id);
+        // 其他页面已签过时只同步列表，保留原来的撤销目标。
+        if (res.status !== 204) {
+          state.lastAutoCheckinId = id;
+          $('#undoBtn').classList.remove('hidden');
+        }
         await loadAllData(); render();
       } catch (e) { alert('签到失败：' + e.message); }
+      finally { state.pendingCheckins.delete(id); }
     }
 
-    function markClicked(id, kind /* 'sign' | 'redeem' */) {
-        if (!state.clicks) state.clicks = {};
-        const rec = state.clicks[id] || { sign: false, redeem: false };
-        rec[kind] = true;
-        state.clicks[id] = rec;
-        saveClicks();
+    function markClicked(item, kind /* 'sign' | 'redeem' */) {
+      const id = item.id;
+      if (state.pendingCheckins.has(id)) return;
+      const rec = state.clicks[id] || { sign: false, redeem: false };
+      rec[kind] = true;
+      state.clicks[id] = rec;
+      saveClicks();
 
-        // 有兑换链接：需要 sign+redeem 都点过才 checkin；没有兑换链接：点 sign 就 checkin
-        const entry = state.entries.find(e => e.id === id);
-        if (!entry) return;
-        if (entry.redeem_url) {
-            if (rec.sign && rec.redeem) doCheckin(id);
-        } else {
-            if (rec.sign) doCheckin(id);
-        }
+      // 有兑换链接时，领取和兑换都点过才算完成。
+      if (rec.sign && (!item.redeem_url || rec.redeem)) doCheckin(id);
     }
     function escapeHtml(s) {
       return s.replace(/[&<>"']/g, c => ({
@@ -1554,6 +1561,7 @@ function parseTagsFromRow(tagsText) {
 }
 
 function canCheckin(entry, today) {
+  if (entry.checked_today || entry.last_checkin_date === today) return false;
   if (!entry.last_checkin_date) return true;  // 从未签到
 
   const last = new Date(entry.last_checkin_date);
@@ -1787,7 +1795,8 @@ export default {
         const entryRes = await env.DB.prepare(`SELECT checkin_type, checkin_interval, last_checkin_date FROM entries WHERE id = ?`).bind(id).first();
         if (!entryRes) return text("条目不存在", 404);
 
-        // 检查是否满足签到条件
+        // 同日重复提交视为已完成，不新增记录。
+        if (entryRes.last_checkin_date === today) return new Response(null, { status: 204 });
         if (!canCheckin(entryRes, today)) {
           return text("还未到签到时间", 400);
         }
@@ -1797,11 +1806,11 @@ export default {
           VALUES (?, ?, ?)
           ON CONFLICT(entry_id, date) DO NOTHING
         `;
-        await env.DB.prepare(sql).bind(id, today, new Date().toISOString()).run();
-
-        // 更新条目的最后签到日期
-        await env.DB.prepare(`UPDATE entries SET last_checkin_date = ? WHERE id = ?`).bind(today, id).run();
-
+        const [insert] = await env.DB.batch([
+          env.DB.prepare(sql).bind(id, today, new Date().toISOString()),
+          env.DB.prepare(`UPDATE entries SET last_checkin_date = ? WHERE id = ? AND last_checkin_date IS NOT ?`).bind(today, id, today)
+        ]);
+        if (insert.meta.changes === 0) return new Response(null, { status: 204 });
         return text("OK", 200);
       } else if (method === "DELETE") {
         await env.DB.prepare(`DELETE FROM checkins WHERE entry_id = ? AND date = ?`).bind(id, today).run();
